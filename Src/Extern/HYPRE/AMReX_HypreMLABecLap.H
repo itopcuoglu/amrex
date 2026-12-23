@@ -111,6 +111,16 @@ public:
     void setIsSingular (bool v) { m_is_singular = v; }
 
     /**
+     * \brief DEBUG overset prototype (IJ mode, no EB): cells where the mask
+     * is 0 are known, with the value 0 (as phi in an overset MAC projection),
+     * as in MLMG with an overset mask (1: unknown, 0: known).  Their rows keep
+     * only the diagonal, and the couplings of other rows to them are zeroed;
+     * the matrix pattern does not change.  Call before setup(); the mask is
+     * copied.  Collective.
+     */
+    void setOversetMask (Vector<iMultiFab const*> const& a_mask);
+
+    /**
      * \brief EB operator: Dirichlet boundary condition on the EB for the
      * following setups (the data are copied; the argument order is
      * MLEBABecLap::setEBDirichlet's).
@@ -238,6 +248,12 @@ public:
 
     //! Build the device maps of the IJ assembly; public for cuda
     void buildIJMaps ();
+
+    //! Overset: remove the couplings of and to known cells from the triplets;
+    //! public for cuda
+    void maskTriplets (Gpu::DeviceVector<HYPRE_BigInt> const& rows,
+                       Gpu::DeviceVector<HYPRE_BigInt> const& cols,
+                       Gpu::DeviceVector<Real>& vals) const;
 
     //! Solve with the IJ system (see m_use_ij); public for cuda
     void solveIJ (Vector<MultiFab*> const& a_sol, Vector<MultiFab const*> const& a_rhs,
@@ -372,6 +388,13 @@ private:
     Vector<Gpu::DeviceVector<HYPRE_BigInt>> m_f2c_rows;
     Vector<Gpu::DeviceVector<HYPRE_BigInt>> m_f2c_cols;
     Gpu::DeviceVector<HYPRE_BigInt> m_ij_rowids; // the local rows
+
+    //! DEBUG overset prototype: the sorted row ids of the known cells of all
+    //! ranks (the couplings across ranks and levels need remote ones), and
+    //! the known flags of the local rows
+    bool m_has_overset = false;
+    Gpu::DeviceVector<HYPRE_BigInt> m_known_ids;
+    Gpu::DeviceVector<char> m_known_rows;
 
     //! EB operator (IJ mode): the scaling of the unknowns (with one ghost
     //! cell), the coarser level's row ids and scaling on the coarsened grids

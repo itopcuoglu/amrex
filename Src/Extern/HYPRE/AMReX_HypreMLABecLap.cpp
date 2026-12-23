@@ -1,5 +1,6 @@
 #include <AMReX_HypreMLABecLap.H>
 #include <AMReX_Hypre.H>
+#include <AMReX_Algorithm.H>
 #include <AMReX_Arena.H>
 #include <AMReX_MultiFabUtil.H>
 #include <AMReX_HypreMLABecLap_K.H>
@@ -1209,6 +1210,7 @@ void HypreMLABecLap::setup (Real a_ascalar, Real a_bscalar,
                                              m_rank_offset, m_comm);
                 ntot = Long(rows.size());
             }
+            if (m_has_overset) { maskTriplets(rows, cols, vals); }
         }
         // Setup reuse: whether the setup (hypre) or the hierarchy (AlgMG) is
         // done anew for this matrix, or kept and the matrix scaled to the
@@ -1401,6 +1403,102 @@ void HypreMLABecLap::setup (Real a_ascalar, Real a_bscalar,
     }
 
 #endif
+}
+
+void HypreMLABecLap::setOversetMask (Vector<iMultiFab const*> const& a_mask)
+{
+#if (AMREX_SPACEDIM == 1)
+    amrex::ignore_unused(a_mask);
+    amrex::Abort("HypreMLABecLap not supported in 1D");
+#else
+    BL_PROFILE("HypreMLABecLap::setOversetMask()");
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_use_ij && !m_eb,
+        "HypreMLABecLap: an overset mask needs IJ mode (" + m_parmparse_prefix +
+        ".hypre_solver or .backend = algmg) and no EB");
+    AMREX_ALWAYS_ASSERT(int(a_mask.size()) == m_nlevels);
+
+    // Known flags of the local rows
+    Long const nrows = m_ij_upper - m_ij_lower + 1;
+    m_known_rows.clear();
+    m_known_rows.resize(nrows, char(0));
+    auto* pknown = m_known_rows.data();
+    for (int ilev = 0; ilev < m_nlevels; ++ilev) {
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(a_mask[ilev] &&
+                                         a_mask[ilev]->boxArray() == m_grids[ilev] &&
+                                         a_mask[ilev]->DistributionMap() == m_dmap[ilev],
+            "HypreMLABecLap: the overset mask must have the grids of the constructor");
+        for (MFIter mfi(m_grids[ilev], m_dmap[ilev]); mfi.isValid(); ++mfi) {
+            auto const& msk = a_mask[ilev]->const_array(mfi);
+            auto const& cid = m_cell_id[ilev]->const_array(mfi);
+            Long const row0 = m_ij_lower;
+            amrex::ParallelFor(mfi.validbox(), [=] AMREX_GPU_DEVICE (int i, int j, int k)
+            {
+                if (msk(i,j,k) == 0) { pknown[cid(i,j,k)-row0] = char(1); }
+            });
+        }
+    }
+    Gpu::streamSynchronize();
+
+    // The ids of all ranks.  Rows are contiguous per rank, so the list
+    // concatenated in rank order is sorted.  (Prototype: the whole list on
+    // every rank; only the ids next to a rank's cells are needed.)
+    Vector<char> hknown(nrows);
+    Gpu::copyAsync(Gpu::deviceToHost, m_known_rows.begin(), m_known_rows.end(), hknown.begin());
+    Gpu::streamSynchronize();
+    Vector<Long> ids;
+    for (Long i = 0; i < nrows; ++i) {
+        if (hknown[i]) { ids.push_back(m_ij_lower + i); }
+    }
+#ifdef AMREX_USE_MPI
+    {
+        int const nprocs = ParallelContext::NProcsSub();
+        int const nlocal = int(ids.size());
+        Vector<int> counts(nprocs), displs(nprocs+1, 0);
+        MPI_Allgather(&nlocal, 1, MPI_INT, counts.data(), 1, MPI_INT, m_comm);
+        std::partial_sum(counts.begin(), counts.end(), displs.begin()+1);
+        Vector<Long> all(displs[nprocs]);
+        MPI_Allgatherv(ids.data(), nlocal, ParallelDescriptor::Mpi_typemap<Long>::type(),
+                       all.data(), counts.data(), displs.data(),
+                       ParallelDescriptor::Mpi_typemap<Long>::type(), m_comm);
+        ids = std::move(all);
+    }
+#endif
+    AMREX_ASSERT(std::is_sorted(ids.begin(), ids.end()));
+    Vector<HYPRE_BigInt> hids(ids.begin(), ids.end());
+    m_known_ids.resize(hids.size());
+    Gpu::copyAsync(Gpu::hostToDevice, hids.begin(), hids.end(), m_known_ids.begin());
+    Gpu::streamSynchronize();
+    m_has_overset = !hids.empty();
+    if (m_verbose) {
+        amrex::Print() << "HypreMLABecLap overset: " << hids.size() << " known of "
+                       << m_rank_offset.back() << " cells on " << m_nlevels << " level(s)\n";
+    }
+#endif
+}
+
+void HypreMLABecLap::maskTriplets (Gpu::DeviceVector<HYPRE_BigInt> const& rows,
+                                   Gpu::DeviceVector<HYPRE_BigInt> const& cols,
+                                   Gpu::DeviceVector<Real>& vals) const
+{
+    BL_PROFILE("HypreMLABecLap::maskTriplets()");
+    auto const* pr = rows.data();
+    auto const* pc = cols.data();
+    auto* pv = vals.data();
+    auto const* prow = m_known_rows.data();
+    auto const* pid = m_known_ids.data();
+    auto const nid = Long(m_known_ids.size());
+    Long const row0 = m_ij_lower;
+    amrex::ParallelFor(Long(vals.size()), [=] AMREX_GPU_DEVICE (Long n) noexcept
+    {
+        if (pr[n] == pc[n]) { return; } // a known row keeps its diagonal
+        bool known = prow[Long(pr[n])-row0] != 0;
+        if (!known) {
+            auto const* it = amrex::lower_bound(pid, pid+nid, pc[n]);
+            known = (it != pid+nid) && (*it == pc[n]);
+        }
+        if (known) { pv[n] = Real(0.0); }
+    });
+    Gpu::streamSynchronize();
 }
 
 void HypreMLABecLap::fail (std::string const& msg) const
@@ -2129,6 +2227,23 @@ void HypreMLABecLap::solveIJ (Vector<MultiFab*> const& a_sol, Vector<MultiFab co
                 hypmlabeclap_rhs(i, j, k, boxlo, boxhi, rhs1, rhs0, bcmsk, bcrhs);
             });
         }
+    }
+    if (m_has_overset) {
+        // Known cells hold zero: no right-hand side.  A nonzero known value
+        // would need its couplings moved to the right-hand side (not done).
+        auto* pb = bvec.data();
+        auto const* px = xvec.data();
+        auto const* pknown = m_known_rows.data();
+        amrex::ParallelFor(nrows, [=] AMREX_GPU_DEVICE (Long i) noexcept
+        {
+            if (pknown[i]) { pb[i] = Real(0.0); }
+        });
+        bool bad = (nrows > 0) && Reduce::Sum<Long>(nrows, [=] AMREX_GPU_DEVICE (Long i) noexcept -> Long
+        {
+            return (pknown[i] && px[i] != Real(0.0)) ? 1 : 0;
+        }) > 0;
+        ParallelAllReduce::Or(bad, m_comm);
+        if (bad) { fail("HypreMLABecLap: overset cells must hold zero (prototype)"); }
     }
     if (m_reuse.scale != Real(1.0)) { // the matrix is scaled to the kept setup
         const Real s = m_reuse.scale;
