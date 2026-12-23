@@ -214,6 +214,9 @@ private:
     Vector<std::unique_ptr<iMultiFab>> m_ndfine;       // nodal fine mask (numbering only)
     Vector<std::unique_ptr<IdFabArray>> m_cgid_on_f;   // level lev-1 gid on coarsened level lev nodes
     Vector<std::unique_ptr<iMultiFab>> m_cndfine_on_f; // level lev-1 nodal fine mask, same layout
+    // DEBUG overset prototype: level lev-1 Dirichlet/overset mask on the coarsened lev layout
+    Vector<std::unique_ptr<iMultiFab>> m_cdm_on_f;
+    bool m_has_overset = false; // overset nodes are known (Dirichlet) values
     Vector<std::unique_ptr<MultiFab>> m_ndvol;         // EB: nodal fluid volume fraction (or null)
     Vector<std::unique_ptr<MultiFab>> m_scale;         // EB: unknown scaling 1/sqrt(ndvol) (or null)
     Vector<std::unique_ptr<MultiFab>> m_cscale_on_f;   // level lev-1 scaling on coarsened level lev nodes

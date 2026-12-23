@@ -253,11 +253,10 @@ HypreMLNodeLap::HypreMLNodeLap (MLNodeLaplacian const& a_linop, std::string a_pr
     const bool rap = (m_linop->m_coarsening_strategy == MLNodeLaplacian::CoarseningStrategy::RAP);
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!rap || !m_linop->m_use_mapped,
         "HypreMLNodeLap: mesh mapping requires the Sigma coarsening strategy");
-    // The known nodes of an overset mask are Dirichlet nodes inside the
-    // domain; the matrix only knows the Dirichlet nodes of the domain faces
-    // and of the coarse/fine boundaries
-    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!m_linop->m_overset_dirichlet_mask,
-        "HypreMLNodeLap: overset masks are not supported");
+    // DEBUG overset prototype: the known nodes of an overset mask are treated
+    // as Dirichlet nodes inside the domain, with their values (from the
+    // initial guess) moved to the right-hand side like the Dirichlet faces.
+    m_has_overset = m_linop->m_overset_dirichlet_mask;
 
     m_comm = m_linop->Communicator();
     m_nprocs = ParallelDescriptor::NProcs(m_comm);
@@ -382,6 +381,7 @@ void HypreMLNodeLap::numberUnknowns ()
     m_ndfine.resize(m_nlevels);
     m_cgid_on_f.resize(m_nlevels);
     m_cndfine_on_f.resize(m_nlevels);
+    m_cdm_on_f.resize(m_nlevels);
 
     // Local numbering per level: count the unknowns this rank owns
     Long nlocal = 0;
@@ -508,6 +508,10 @@ void HypreMLNodeLap::numberUnknowns ()
         m_cndfine_on_f[lev]->setVal(0);
         m_cndfine_on_f[lev]->ParallelCopy(*m_ndfine[lev-1], 0, 0, 1, IntVect(0), IntVect(0),
                                           m_geom[lev-1].periodicity());
+        m_cdm_on_f[lev] = std::make_unique<iMultiFab>(cba, m_dmap[lev], 1, 0, host_info());
+        m_cdm_on_f[lev]->setVal(0);
+        m_cdm_on_f[lev]->ParallelCopy(*m_dmsk[lev-1], 0, 0, 1, IntVect(0), IntVect(0),
+                                      m_geom[lev-1].periodicity());
         if (m_scale[lev-1] || m_scale[lev]) {
             m_cscale_on_f[lev] = std::make_unique<MultiFab>(cba, m_dmap[lev], 1, 0, host_info());
             m_cscale_on_f[lev]->setVal(1.0);
@@ -519,6 +523,41 @@ void HypreMLNodeLap::numberUnknowns ()
         Gpu::streamSynchronize();
     }
     m_ndfine.clear();   // only needed for the numbering
+
+    // DEBUG overset prototype: count coarse/fine nodes where the levels'
+    // overset masks disagree (fine known but coarse unknown, or the reverse)
+    if (m_has_overset) {
+        for (int lev = 1; lev < m_nlevels; ++lev) {
+            const int rr = m_ref_ratio[lev-1];
+            Long n_fk_cu = 0, n_fu_ck = 0, n_ov = 0;
+            for (MFIter mfi(*m_gid[lev]); mfi.isValid(); ++mfi) {
+                auto const& dm = m_dmsk[lev]->const_array(mfi);
+                auto const& own = m_owner[lev]->const_array(mfi);
+                auto const& cg = m_cgid_on_f[lev]->const_array(mfi);
+                auto const& cdm = m_cdm_on_f[lev]->const_array(mfi);
+                amrex::LoopOnCpu(mfi.validbox(), [&] (int i, int j, [[maybe_unused]] int k)
+                {
+                    const IntVect n(AMREX_D_DECL(i,j,k));
+                    if (!own(n)) { return; }
+                    if (dm(n) == nodelap_detail::overset_node) { ++n_ov; }
+                    bool coincident = true;
+                    for (int d = 0; d < AMREX_SPACEDIM; ++d) { if (n[d] % rr) { coincident = false; } }
+                    if (!coincident || !dm(n)) { return; } // only coarse/fine (masked) coincident nodes
+                    const IntVect I = amrex::coarsen(n, rr);
+                    const bool fk = (dm(n) == nodelap_detail::overset_node);
+                    const bool ck = (cdm(I) == nodelap_detail::overset_node);
+                    if (fk && !ck && cg(I) >= 0) { ++n_fk_cu; }
+                    if (!fk && ck) { ++n_fu_ck; }
+                });
+            }
+            ParallelAllReduce::Sum(n_fk_cu, m_comm);
+            ParallelAllReduce::Sum(n_fu_ck, m_comm);
+            ParallelAllReduce::Sum(n_ov, m_comm);
+            amrex::Print() << "HypreMLNodeLap overset: level " << lev << ": " << n_ov
+                           << " overset nodes; coincident nodes fine-known/coarse-unknown "
+                           << n_fk_cu << ", fine-unmasked/coarse-known " << n_fu_ck << "\n";
+        }
+    }
 
     if (m_verbose > 0) {
         amrex::Print() << "HypreMLNodeLap: " << m_nglobal << " composite unknowns on "
@@ -574,10 +613,14 @@ void HypreMLNodeLap::buildMatrix ()
         IdFabArray gid_d(m_nd_grids[lev], m_dmap[lev], 1, 0);
         amrex::Copy(gid_d, *m_gid[lev], 0, 0, 1, 0);
         IdFabArray cgid_d;
+        iMultiFab cdm_d;
         if (lev > 0) {
             cgid_d.define(m_cgid_on_f[lev]->boxArray(), m_dmap[lev], 1, 0);
             amrex::Copy(cgid_d, *m_cgid_on_f[lev], 0, 0, 1, 0);
+            cdm_d.define(m_cdm_on_f[lev]->boxArray(), m_dmap[lev], 1, 0);
+            amrex::Copy(cdm_d, *m_cdm_on_f[lev], 0, 0, 1, 0);
         }
+        const bool has_overset = m_has_overset;
         // Device copies of the unknown scaling (S' = s S s)
         MultiFab sc_d, csc_d;
         const bool has_sc = static_cast<bool>(m_scale[lev]);
@@ -614,7 +657,8 @@ void HypreMLNodeLap::buildMatrix ()
             Array4<int const> ccf;
             if (has_fine) { ccf = m_linop->m_cc_fine_mask[lev]->const_array(mfi); }
             Array4<Long const> cgid;
-            if (lev > 0) { cgid = cgid_d.const_array(mfi); }
+            Array4<int const> cdm;
+            if (lev > 0) { cgid = cgid_d.const_array(mfi); cdm = cdm_d.const_array(mfi); }
             Array4<Real const> sc, csc;
             if (has_sc) { sc = sc_d.const_array(mfi); }
             if (has_csc) { csc = csc_d.const_array(mfi); }
@@ -670,6 +714,19 @@ void HypreMLNodeLap::buildMatrix ()
                 }
                 return false;
             };
+            // DEBUG overset prototype: known values are the Dirichlet domain
+            // nodes and the overset nodes of this level (or, for a coarse node
+            // a hanging node interpolates from, of either level)
+            auto known = [=] AMREX_GPU_DEVICE (IntVect const& n) -> bool
+            {
+                return on_dirichlet(n) || (has_overset && dm(n) == nodelap_detail::overset_node);
+            };
+            auto known_c = [=] AMREX_GPU_DEVICE (IntVect const& cn, IntVect const& fn) -> bool
+            {
+                return on_dirichlet(fn) ||
+                    (has_overset && (cdm(cn) == nodelap_detail::overset_node ||
+                                     dm(fn) == nodelap_detail::overset_node));
+            };
 
             // Dirichlet domain nodes (fine index, weight) of a corner node: the
             // node itself, or the coarse Dirichlet nodes that a hanging node
@@ -678,7 +735,7 @@ void HypreMLNodeLap::buildMatrix ()
             // coarsenable
             auto dmap_nodes = [=] AMREX_GPU_DEVICE (IntVect const& n, IntVect* dn, Real* dw) -> int
             {
-                if (on_dirichlet(n)) {
+                if (known(n)) {
                     dn[0] = n;
                     dw[0] = Real(1.0);
                     return 1;
@@ -690,7 +747,7 @@ void HypreMLNodeLap::buildMatrix ()
                 int nd = 0;
                 for (int k = 0; k < m; ++k) {
                     const IntVect fn = cn[k]*rr;
-                    if (cgid(cn[k]) < 0 && on_dirichlet(fn)) {
+                    if (cgid(cn[k]) < 0 && known_c(cn[k], fn)) {
                         dn[nd] = fn;
                         dw[nd] = cw[k];
                         ++nd;
@@ -708,7 +765,7 @@ void HypreMLNodeLap::buildMatrix ()
                     w[0] = (sc && scaled) ? sc(n) : Real(1.0);
                     return 1;
                 }
-                if (rr == 1 || !dm(n) || on_dirichlet(n)) { return 0; }
+                if (rr == 1 || !dm(n) || known(n)) { return 0; }
                 IntVect cn[nnodes_cell];
                 Real cw[nnodes_cell];
                 const int m = interp_stencil(n, rr, cn, cw);
@@ -830,6 +887,10 @@ void HypreMLNodeLap::buildMatrix ()
                     if ((dlo[d] && ndbx.smallEnd(d) == domain.smallEnd(d)) ||
                         (dhi[d] && ndbx.bigEnd(d) == domain.bigEnd(d)+1)) { touches_dirichlet = true; }
                 }
+            }
+            if (has_overset && !touches_dirichlet) {
+                touches_dirichlet = (*m_dmsk[lev])[mfi].max<RunOn::Host>(mfi.validbox(), 0)
+                    == nodelap_detail::overset_node;
             }
             if (!touches_dirichlet) { continue; }
             amrex::ParallelFor(ccbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
@@ -1332,15 +1393,18 @@ void HypreMLNodeLap::getSolution (Vector<MultiFab*> const& a_sol)
         hsol[lev]->ParallelAdd(tmp, 0, 0, 1, m_geom[lev].periodicity());
         Gpu::streamSynchronize();
 
-        // Dirichlet domain nodes keep their given values
-        if (m_has_dirichlet) {
+        // Dirichlet domain nodes (and overset nodes) keep their given values
+        if (m_has_dirichlet || m_has_overset) {
             auto orig = host_copy(*a_sol[lev], 0);
             for (MFIter mfi(*hsol[lev]); mfi.isValid(); ++mfi) {
                 auto const& s = hsol[lev]->array(mfi);
                 auto const& o = orig->const_array(mfi);
                 amrex::LoopOnCpu(mfi.validbox(), [&] (int i, int j, [[maybe_unused]] int k)
                 {
-                    if (onDirichletFace(lev, IntVect(AMREX_D_DECL(i,j,k)))) { s(i,j,k) = o(i,j,k); }
+                    if (onDirichletFace(lev, IntVect(AMREX_D_DECL(i,j,k))) ||
+                        (m_has_overset && (*m_dmsk[lev])[mfi].const_array()(i,j,k) == nodelap_detail::overset_node)) {
+                        s(i,j,k) = o(i,j,k);
+                    }
                 });
             }
         }
@@ -1362,7 +1426,8 @@ void HypreMLNodeLap::getSolution (Vector<MultiFab*> const& a_sol)
                 amrex::LoopOnCpu(mfi.validbox(), [&] (int i, int j, [[maybe_unused]] int k)
                 {
                     const IntVect n(AMREX_D_DECL(i,j,k));
-                    if (gid(n) >= 0 || !dm(n) || onDirichletFace(lev, n)) { return; }
+                    if (gid(n) >= 0 || !dm(n) || onDirichletFace(lev, n) ||
+                        (m_has_overset && dm(n) == nodelap_detail::overset_node)) { return; }
                     IntVect cn[nnodes_cell];
                     Real cw[nnodes_cell];
                     const int m = interp_stencil(n, rr, cn, cw);
